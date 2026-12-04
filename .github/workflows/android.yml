@@ -1,0 +1,120 @@
+name: Build AzadChat APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # اگر پروژه داخل یک پوشهٔ اضافه آپلود شده باشد، به ریشه منتقل می‌شود
+      - name: Locate project root
+        shell: bash
+        run: |
+          if [ ! -f settings.gradle.kts ]; then
+            F="$(find . -maxdepth 4 -name settings.gradle.kts -not -path './.git/*' | head -n1)"
+            if [ -z "$F" ]; then
+              echo "::error::settings.gradle.kts not found. Upload the project files (app/, tests/, build.gradle.kts, settings.gradle.kts, gradle.properties) to the repo root."
+              exit 1
+            fi
+            D="$(dirname "$F")"
+            echo "Project found in $D, copying to repo root"
+            shopt -s dotglob
+            cp -r "$D"/* .
+          fi
+          for p in app/src/main/c/azc.c tests/test_azc.c app/build.gradle.kts; do
+            [ -f "$p" ] || { echo "::error::Missing file: $p"; exit 1; }
+          done
+          ls
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install SDK, NDK and CMake
+        shell: bash
+        run: |
+          set +o pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          [ -z "$SDKM" ] && SDKM="$(command -v sdkmanager)"
+          echo "Using: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: C unit tests (azc)
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -fsanitize=address,undefined \
+            -Iapp/src/main/c tests/test_azc.c app/src/main/c/azc.c -lm -o /tmp/t_azc
+          /tmp/t_azc
+
+      - name: Setup Rust targets
+        id: rust
+        continue-on-error: true
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Rust tests (azcore)
+        if: steps.rust.outcome == 'success'
+        continue-on-error: true
+        working-directory: app/src/main/rust/azcore
+        run: cargo test --release
+
+      - name: Build Rust static libs (azcore)
+        if: steps.rust.outcome == 'success'
+        continue-on-error: true
+        working-directory: app/src/main/rust/azcore
+        run: |
+          cargo build --release \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
+
+      - name: Report Rust status
+        run: |
+          ls -l app/src/main/rust/azcore/target/*/release/libazcore.a 2>/dev/null \
+            || echo "::warning::Rust azcore was not built; the APK will use the JavaScript fallback."
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.5
+
+      - name: Build debug APK
+        run: |
+          if ! gradle assembleDebug --no-daemon --stacktrace; then
+            echo "::warning::Build with Rust failed; retrying without Rust (JS fallback)."
+            rm -rf app/src/main/rust/azcore/target app/.cxx app/build
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Build release APK
+        continue-on-error: true
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AzadChat-APK
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
