@@ -21,14 +21,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # اگر پروژه داخل یک پوشهٔ اضافه آپلود شده باشد، به ریشه منتقل می‌شود
-      - name: Locate project root
+      # اگر پروژه به شکل زیپ آپلود شده باشد، باز می‌شود؛ اگر داخل پوشهٔ اضافه باشد، به ریشه می‌آید
+      - name: Prepare project
         shell: bash
         run: |
           if [ ! -f settings.gradle.kts ]; then
+            Z="$(ls -1 ./*.zip 2>/dev/null | head -n1)"
+            if [ -n "$Z" ]; then
+              echo "Extracting $Z"
+              unzip -q -o "$Z"
+            fi
+          fi
+          if [ ! -f settings.gradle.kts ]; then
             F="$(find . -maxdepth 4 -name settings.gradle.kts -not -path './.git/*' | head -n1)"
             if [ -z "$F" ]; then
-              echo "::error::settings.gradle.kts not found. Upload the project files (app/, tests/, build.gradle.kts, settings.gradle.kts, gradle.properties) to the repo root."
+              echo "::error::settings.gradle.kts not found (no project files and no zip in repo root)."
               exit 1
             fi
             D="$(dirname "$F")"
